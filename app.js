@@ -1,13 +1,14 @@
 // ─────────────────────────────────────────────────────────────────
-// Movie Poster Generator + Zernio Batch Scheduler — single-file version
-// Title in -> TMDB fetch -> branded image -> upload to Zernio -> scheduled post
+// Marketing Poster Generator + Zernio Batch Scheduler — single-file version
+// Search query in -> Pexels stock photo -> branded image -> upload to
+// Zernio -> scheduled post. Generic promo poster: headline + copy + CTA.
 //
 // Setup:
 //   npm install express node-fetch@2 sharp dotenv
 //   Install ffmpeg on your system (brew install ffmpeg / apt install ffmpeg)
 //     — required only for the /generate-video (TikTok) route
 //   Create a .env file with:
-//     TMDB_API_KEY=your_tmdb_key
+//     PEXELS_API_KEY=your_pexels_key
 //     ZERNIO_API_KEY=your_zernio_key
 //     ZERNIO_DEFAULT_ACCOUNT_ID=your_zernio_account_id   (optional default)
 //     ZERNIO_DEFAULT_PLATFORM=tiktok                      (optional default)
@@ -29,7 +30,7 @@ const app = express();
 app.use(express.json({ limit: '2mb' }));
 
 const PORT = process.env.PORT || 3000;
-const TMDB_API_KEY = process.env.TMDB_API_KEY;
+const PEXELS_API_KEY = process.env.PEXELS_API_KEY;
 const ZERNIO_API_KEY = process.env.ZERNIO_API_KEY;
 const ZERNIO_BASE = 'https://zernio.com/api/v1';
 const ZERNIO_DEFAULT_ACCOUNT_ID = process.env.ZERNIO_DEFAULT_ACCOUNT_ID || '';
@@ -53,107 +54,101 @@ const ZERNIO_TIKTOK_ALLOW_STITCH = true;
 const DATA_DIR = path.join(__dirname, 'data');
 const QUEUE_FILE = path.join(DATA_DIR, 'batch-queue.json');
 
-const TMDB_BASE = 'https://api.themoviedb.org/3';
-// w500 instead of w780 -> smaller download from TMDB, faster generation
-const IMAGE_BASE = 'https://image.tmdb.org/t/p/w500';
+const PEXELS_BASE = 'https://api.pexels.com/v1';
 
 // Horizontal/portrait layout — used for X posts (image)
-const LAYOUT_POST = { width: 1080, height: 1350, posterHeight: 950 };
-// Vertical layout — used for TikTok (9:16, feeds into the video step)
-const LAYOUT_VIDEO = { width: 1080, height: 1920, posterHeight: 1500 };
+const LAYOUT_POST = { width: 1080, height: 1350, photoHeight: 950 };
+
+// Vertical layout — used for TikTok (9:16, feeds into the video step).
+// Photo gets ~60% of the frame (1152px), text zone (hook/copy/CTA) gets ~40%
+// (768px) — enough room for hook/copy/CTA to render at a readable size
+// without shrinking the photo down to a thin strip.
+const LAYOUT_VIDEO = { width: 1080, height: 1920, photoHeight: 1152 };
 
 const JPEG_QUALITY = 82; // 0-100, lower = smaller file / faster upload, less sharp
 
-// TMDB genre IDs -> names (static list from TMDB, movies only)
-const GENRE_MAP = {
-  28: 'Action', 12: 'Adventure', 16: 'Animation', 35: 'Comedy',
-  80: 'Crime', 99: 'Documentary', 18: 'Drama', 10751: 'Family',
-  14: 'Fantasy', 36: 'History', 27: 'Horror', 10402: 'Music',
-  9648: 'Mystery', 10749: 'Romance', 878: 'Sci-Fi', 10770: 'TV Movie',
-  53: 'Thriller', 10752: 'War', 37: 'Western'
-};
+// Curated accent palette — a random one is picked per poster for the stripe
+// under the photo and the CTA button, so a batch doesn't look monotonous.
+// Background stays black and hook/copy text always stays white regardless.
+const ACCENT_PALETTE = [
+  '#E63946', // red
+  '#F4A261', // orange
+  '#2A9D8F', // teal
+  '#457B9D', // blue
+  '#8338EC', // purple
+  '#FF006E', // pink
+  '#06D6A0', // mint
+  '#FFD60A', // yellow
+  '#EF476F', // rose
+  '#118AB2'  // ocean blue
+];
 
-// Caption templates. Add your own — each just needs a label + accent color.
-const TEMPLATES = {
-  tonights_pick: { label: "TONIGHT'S PICK 🎬", accent: '#E63946' },
-  hidden_gem: { label: 'HIDDEN GEM 💎', accent: '#457B9D' },
-  if_you_liked: { label: 'IF YOU LIKED...', accent: '#2A9D8F' },
-  mood_pick: { label: 'NEED THIS TONIGHT', accent: '#F4A261' },
-  rating_check: { label: 'IS THIS ACTUALLY GOOD?', accent: '#8338EC' }
-};
-
-// ── TMDB lookup ─────────────────────────────────────────────────
-async function searchMovie(title, apiKey) {
-  const searchUrl = `${TMDB_BASE}/search/movie?api_key=${apiKey}&query=${encodeURIComponent(title)}`;
-  const res = await fetch(searchUrl);
-  if (!res.ok) throw new Error(`TMDB search failed: ${res.status}`);
-
-  const data = await res.json();
-  const movie = data.results && data.results[0];
-  if (!movie) throw new Error(`No TMDB results for "${title}"`);
-  return movie;
+// Cycles through the palette in order (not random) so colors are guaranteed
+// not to repeat until the whole palette has been used once — e.g. posters
+// 1-10 each get a different color, poster 11 starts the palette over.
+let paletteIndex = 0;
+function nextAccentColor() {
+  const color = ACCENT_PALETTE[paletteIndex % ACCENT_PALETTE.length];
+  paletteIndex++;
+  return color;
 }
 
-// Calls TMDB's dedicated images endpoint, which is the only place
-// backdrops, logos, and every language variant actually live.
-// include_image_language lets you ask for e.g. "en,null" so you get
-// English-tagged images plus language-neutral ones (most logos/backdrops
-// have no dialogue baked in, so they're tagged null).
-async function fetchMovieImages(movieId, apiKey, language) {
-  const langParam = language ? `&include_image_language=${language},null` : '';
-  const url = `${TMDB_BASE}/movie/${movieId}/images?api_key=${apiKey}${langParam}`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`TMDB images fetch failed: ${res.status}`);
+// Hashtag pool for Instagram first comments. Edit this list to fit your
+// niche — these are intentionally generic starting defaults.
+const HASHTAG_POOL = [
+  '#fyp', '#trending', '#viral', '#explore', '#discover',
+  '#growth', '#tipsandtricks', '#lifehack', '#dailytips', '#worthit',
+  '#mustsee', '#gamechanger', '#smallbusiness', '#creator', '#newpost'
+];
 
-  const data = await res.json();
-  return {
-    posters: data.posters || [],   // portrait, ~2:3 ratio
-    backdrops: data.backdrops || [], // landscape, ~16:9 ratio
-    logos: data.logos || []        // transparent PNGs, title treatments
-  };
-}
-
-// Picks the best image of a given type from the images array:
-// prefers the requested language, falls back to the highest-voted one.
-function pickBestImage(images, language) {
-  if (!images.length) return null;
-  const inLanguage = language ? images.filter(img => img.iso_639_1 === language) : [];
-  const pool = inLanguage.length ? inLanguage : images;
-  return pool.sort((a, b) => (b.vote_average || 0) - (a.vote_average || 0))[0];
-}
-
-/**
- * imageType: 'poster' (default), 'backdrop', or 'logo'
- * language: ISO 639-1 code e.g. 'en' — omit to just take TMDB's top pick
- */
-async function fetchMovie(title, apiKey, { imageType = 'poster', language } = {}) {
-  if (!apiKey) throw new Error('Missing TMDB_API_KEY');
-  if (!title) throw new Error('Missing movie title');
-
-  const movie = await searchMovie(title, apiKey);
-
-  let filePath;
-  if (imageType === 'poster' && !language) {
-    // fast path: search results already include a default poster_path,
-    // no need for the extra /images call
-    filePath = movie.poster_path;
-  } else {
-    const images = await fetchMovieImages(movie.id, apiKey, language);
-    const chosen = pickBestImage(images[`${imageType}s`] || [], language);
-    filePath = chosen ? chosen.file_path : movie.poster_path;
+// Cycles through HASHTAG_POOL the same way nextAccentColor cycles the color
+// palette — picks the next `count` tags in rotating order (wrapping around)
+// so a batch doesn't repeat the same set every time, and returns them as a
+// single space-joined string ready to drop into a first comment.
+let hashtagIndex = 0;
+function nextHashtagSet(count = 5) {
+  const tags = [];
+  for (let i = 0; i < count; i++) {
+    tags.push(HASHTAG_POOL[hashtagIndex % HASHTAG_POOL.length]);
+    hashtagIndex++;
   }
+  return tags.join(' ');
+}
 
-  if (!filePath) throw new Error(`"${movie.title}" has no ${imageType} available`);
+// Resolves a firstComment field into its final text. Supports a
+// `{hashtags}` token that gets replaced with the next rotating set of
+// hashtags from HASHTAG_POOL — e.g. "Shop the link in bio! {hashtags}"
+// becomes "Shop the link in bio! #fyp #trending #viral #explore #discover".
+// Plain text with no token is used exactly as written. Empty/blank input
+// means no first comment gets posted.
+function resolveFirstComment(firstComment) {
+  if (!firstComment || !firstComment.trim()) return '';
+  if (firstComment.includes('{hashtags}')) {
+    return firstComment.replace('{hashtags}', nextHashtagSet(5)).trim();
+  }
+  return firstComment.trim();
+}
+
+// orientation: 'portrait' (default, matches LAYOUT_POST/LAYOUT_VIDEO crop),
+// 'landscape', or 'square'. size: pulls the 'large' rendition — big enough
+// to crop into either layout without visible upscaling.
+async function searchPexelsPhoto(query, apiKey, { orientation = 'portrait' } = {}) {
+  if (!apiKey) throw new Error('Missing PEXELS_API_KEY');
+  if (!query) throw new Error('Missing search query');
+
+  const url = `${PEXELS_BASE}/search?query=${encodeURIComponent(query)}&per_page=10&orientation=${orientation}`;
+  const res = await fetch(url, { headers: { Authorization: apiKey } });
+  if (!res.ok) throw new Error(`Pexels search failed: ${res.status}`);
+
+  const data = await res.json();
+  const photo = data.photos && data.photos[0];
+  if (!photo) throw new Error(`No Pexels results for "${query}"`);
 
   return {
-    id: movie.id,
-    title: movie.title,
-    overview: movie.overview,
-    releaseYear: (movie.release_date || '').slice(0, 4),
-    rating: movie.vote_average ? movie.vote_average.toFixed(1) : null,
-    genres: (movie.genre_ids || []).map(id => GENRE_MAP[id]).filter(Boolean),
-    imageType,
-    posterUrl: `${IMAGE_BASE}${filePath}`
+    id: photo.id,
+    photographer: photo.photographer,
+    photoUrl: photo.src.large2x || photo.src.large || photo.src.original,
+    sourcePageUrl: photo.url // Pexels requires attribution — keep this around
   };
 }
 
@@ -182,51 +177,157 @@ function wrapText(text, maxCharsPerLine) {
   return lines;
 }
 
-function buildOverlaySvg({ title, hook, rating, genres, templateKey, layout }) {
-  const { width, height, posterHeight } = layout;
-  const textHeight = height - posterHeight;
-  const template = TEMPLATES[templateKey] || TEMPLATES.tonights_pick;
-  const hookLines = wrapText(hook || '', 42).slice(0, 3);
-  const genreText = escapeXml((genres || []).slice(0, 2).join(' / '));
+// Shrink-to-fit for a text block: starts at `startFontSize` and steps down
+// (never below `minFontSize`) until the wrapped text's total height fits
+// inside `maxHeight`. Text is NEVER truncated/sliced — if it still doesn't
+// fit at the minimum font size, it renders at the minimum size as-is rather
+// than dropping any words. `weightFactor` approximates average character
+// width as a fraction of font size (bold text is wider per character than
+// regular weight), used to estimate how many characters fit per line.
+function fitTextBlock(text, { maxWidth, maxHeight, startFontSize, minFontSize, weightFactor, lineHeightRatio = 1.22, step = 2 }) {
+  let fontSize = startFontSize;
+  let lines = [];
+  let lineHeight = 0;
 
-  const hookTspans = hookLines
-    .map((line, i) => `<tspan x="50%" dy="${i === 0 ? 0 : 44}">${escapeXml(line)}</tspan>`)
+  while (fontSize >= minFontSize) {
+    const maxCharsPerLine = Math.max(4, Math.floor(maxWidth / (fontSize * weightFactor)));
+    lines = wrapText(text || '', maxCharsPerLine);
+    lineHeight = fontSize * lineHeightRatio;
+    const totalHeight = lines.length * lineHeight;
+    if (totalHeight <= maxHeight || fontSize === minFontSize) break;
+    fontSize -= step;
+  }
+
+  return { fontSize, lines, lineHeight, totalHeight: lines.length * lineHeight };
+}
+
+// hook = headline, copy = supporting line, cta = button text (e.g. "Shop Now",
+// "Learn More", "Grab Yours"). Replaces the movie app's title/hook/rating/genres.
+//
+// Layout is a tight stack, not independently-centered zones: hook, copy, and
+// CTA are each sized to their ACTUAL content height (not a fixed zone), then
+// placed one after another with a small fixed gap (GAP_HOOK_COPY /
+// GAP_COPY_CTA) between them. The whole stack is then centered as one group
+// within the text area. This keeps copy/CTA close to the hook for
+// readability while still making overlap impossible by construction — each
+// block's Y position is derived from the actual bottom edge of the block
+// above it plus the gap, never from a shared fixed zone boundary.
+const GAP_HOOK_COPY = 22;  // px between bottom of hook and top of copy
+const GAP_COPY_CTA = 30;   // px between bottom of copy and top of CTA button
+
+function buildOverlaySvg({ hook, copy, cta, layout }) {
+  const { width, height, photoHeight } = layout;
+  const textHeight = height - photoHeight;
+  const accentColor = nextAccentColor();
+  const usableWidth = width - 160; // 80px padding each side so text never crowds the edges
+  const ctaHeight = 64;
+
+  // Fit hook/copy against generous caps (not hard zone boundaries) — real
+  // constraint is the total stack fitting textHeight, checked below.
+  const hookFit = fitTextBlock(hook, {
+    maxWidth: usableWidth,
+    maxHeight: textHeight * 0.55,
+    startFontSize: 58,
+    minFontSize: 30,
+    weightFactor: 0.58 // bold
+  });
+  const copyFit = fitTextBlock(copy, {
+    maxWidth: usableWidth,
+    maxHeight: textHeight * 0.3,
+    startFontSize: 32,
+    minFontSize: 18,
+    weightFactor: 0.5 // regular
+  });
+
+  // CTA rendered as a pill/button so it reads as clickable/actionable even
+  // though it's a static image. Button width scales to the text at a base
+  // font size; if that would make the button wider than the canvas allows,
+  // the font shrinks instead of the button overflowing.
+  let ctaFontSize = 30;
+  let ctaText = escapeXml(cta || 'Learn More');
+  let ctaWidth = Math.max(240, ctaText.length * (ctaFontSize * 0.62) + 80);
+  const maxCtaWidth = width - 160;
+  if (ctaWidth > maxCtaWidth) {
+    ctaFontSize = Math.max(18, Math.floor(ctaFontSize * (maxCtaWidth / ctaWidth)));
+    ctaWidth = maxCtaWidth;
+  }
+
+  // Total height of the stack as actually rendered. If this overflows the
+  // available text area (rare — only with very long hook+copy at min font
+  // size), shrink the two gaps first before anything else, since losing a
+  // few px of whitespace is preferable to losing font size or overlapping.
+  let stackHeight = hookFit.totalHeight + GAP_HOOK_COPY + copyFit.totalHeight + GAP_COPY_CTA + ctaHeight;
+  let gapHookCopy = GAP_HOOK_COPY;
+  let gapCopyCta = GAP_COPY_CTA;
+  if (stackHeight > textHeight) {
+    const overflow = stackHeight - textHeight;
+    const shrink = Math.min(overflow / 2, GAP_HOOK_COPY - 8, GAP_COPY_CTA - 8);
+    if (shrink > 0) {
+      gapHookCopy -= shrink;
+      gapCopyCta -= shrink;
+      stackHeight -= shrink * 2;
+    }
+  }
+
+  // Anchor the stack near the TOP of the text zone (close under the photo/
+  // accent bar) instead of centering it in the full 40% zone — that's what
+  // was creating the gap between the image and the hook. TOP_PADDING is the
+  // breathing room right under the accent stripe. If the stack is tall
+  // enough that top-anchoring would push it past the bottom of the frame,
+  // clamp to the lowest position where it still fits fully (acts like
+  // bottom-aligned in that edge case, never overflows).
+  const TOP_PADDING = 40;
+  const lowestFittingTop = photoHeight + Math.max(0, textHeight - stackHeight);
+  const stackTop = Math.min(photoHeight + TOP_PADDING, lowestFittingTop);
+
+  const hookBlockTop = stackTop;
+  const hookStartY = hookBlockTop + hookFit.fontSize * 0.85;
+
+  const copyBlockTop = hookBlockTop + hookFit.totalHeight + gapHookCopy;
+  const copyStartY = copyBlockTop + copyFit.fontSize * 0.85;
+
+  const ctaY = copyBlockTop + copyFit.totalHeight + gapCopyCta;
+
+  const hookTspans = hookFit.lines
+    .map((line, i) => `<tspan x="50%" dy="${i === 0 ? 0 : hookFit.lineHeight}">${escapeXml(line)}</tspan>`)
     .join('');
+  const copyTspans = copyFit.lines
+    .map((line, i) => `<tspan x="50%" dy="${i === 0 ? 0 : copyFit.lineHeight}">${escapeXml(line)}</tspan>`)
+    .join('');
+
+  const ctaX = (width - ctaWidth) / 2;
 
   return `
   <svg width="${width}" height="${height}">
     <defs>
       <style>
-        .label { font: 700 34px sans-serif; fill: ${template.accent}; letter-spacing: 2px; }
-        .title { font: 800 56px sans-serif; fill: #ffffff; }
-        .hook { font: 400 34px sans-serif; fill: #e6e6e6; }
-        .meta { font: 600 30px sans-serif; fill: #ffffff; }
+        .hook { font-weight: 800; font-family: sans-serif; fill: #ffffff; }
+        .copy { font-weight: 700; font-family: sans-serif; fill: #ffffff; }
+        .cta { font-weight: 800; font-family: sans-serif; fill: #ffffff; }
       </style>
     </defs>
 
-    <rect x="0" y="${posterHeight}" width="${width}" height="${textHeight}" fill="#0d0d0d"/>
-    <rect x="0" y="${posterHeight}" width="${width}" height="6" fill="${template.accent}"/>
+    <rect x="0" y="${photoHeight}" width="${width}" height="${textHeight}" fill="#0d0d0d"/>
+    <rect x="0" y="${photoHeight}" width="${width}" height="6" fill="${accentColor}"/>
 
-    <text x="50%" y="${posterHeight + 65}" text-anchor="middle" class="label">${escapeXml(template.label)}</text>
-    <text x="50%" y="${posterHeight + 125}" text-anchor="middle" class="title">${escapeXml(title)}</text>
-    <text x="50%" y="${posterHeight + 190}" text-anchor="middle" class="hook">${hookTspans}</text>
+    <text x="50%" y="${hookStartY}" text-anchor="middle" class="hook" style="font-size:${hookFit.fontSize}px">${hookTspans}</text>
+    <text x="50%" y="${copyStartY}" text-anchor="middle" class="copy" style="font-size:${copyFit.fontSize}px">${copyTspans}</text>
 
-    <text x="50%" y="${height - 40}" text-anchor="middle" class="meta">
-      ${rating ? `⭐ ${escapeXml(String(rating))}/10` : ''}${rating && genreText ? '   •   ' : ''}${genreText}
-    </text>
+    <rect x="${ctaX}" y="${ctaY}" width="${ctaWidth}" height="${ctaHeight}" rx="32" fill="${accentColor}"/>
+    <text x="50%" y="${ctaY + ctaHeight / 2 + ctaFontSize * 0.35}" text-anchor="middle" class="cta" style="font-size:${ctaFontSize}px">${ctaText}</text>
   </svg>`;
 }
 
-async function generatePosterImage({ posterUrl, title, hook, rating, genres, templateKey, layout = LAYOUT_POST }) {
-  const posterRes = await fetch(posterUrl);
-  if (!posterRes.ok) throw new Error(`Failed to download poster: ${posterRes.status}`);
-  const posterBuffer = Buffer.from(await posterRes.arrayBuffer());
+async function generatePosterImage({ photoUrl, hook, copy, cta, layout = LAYOUT_POST }) {
+  const photoRes = await fetch(photoUrl);
+  if (!photoRes.ok) throw new Error(`Failed to download photo: ${photoRes.status}`);
+  const photoBuffer = Buffer.from(await photoRes.arrayBuffer());
 
-  const posterResized = await sharp(posterBuffer)
-    .resize(layout.width, layout.posterHeight, { fit: 'cover' })
+  const photoResized = await sharp(photoBuffer)
+    .resize(layout.width, layout.photoHeight, { fit: 'cover' })
     .toBuffer();
 
-  const overlaySvg = buildOverlaySvg({ title, hook, rating, genres, templateKey, layout });
+  const overlaySvg = buildOverlaySvg({ hook, copy, cta, layout });
 
   return sharp({
     create: {
@@ -237,7 +338,7 @@ async function generatePosterImage({ posterUrl, title, hook, rating, genres, tem
     }
   })
     .composite([
-      { input: posterResized, top: 0, left: 0 },
+      { input: photoResized, top: 0, left: 0 },
       { input: Buffer.from(overlaySvg), top: 0, left: 0 }
     ])
     // JPEG instead of PNG: photographic content compresses far smaller
@@ -247,10 +348,11 @@ async function generatePosterImage({ posterUrl, title, hook, rating, genres, tem
     .toBuffer();
 }
 
-// ── Video generation (ffmpeg Ken Burns zoom, for TikTok) ──────────
+// ── Video generation (ffmpeg, for TikTok) ──────────
 // Takes a still JPEG buffer and turns it into a short vertical MP4:
-// slow zoom-in over `seconds`, silent (no audio track — add music
-// after upload inside TikTok to stay in their sound library and
+// the frame is completely static (no Ken Burns zoom/pan) — the same
+// full-resolution image the whole clip, silent (no audio track — add
+// music after upload inside TikTok to stay in their sound library and
 // avoid copyright flags on unlicensed tracks).
 async function imageToVideo(imageBuffer, { width, height }, seconds = 3) {
   const tmpDir = os.tmpdir();
@@ -260,24 +362,29 @@ async function imageToVideo(imageBuffer, { width, height }, seconds = 3) {
 
   await fs.writeFile(inputPath, imageBuffer);
 
+  // Full 1080x1920 output ran over the host's memory limit, so this stays
+  // at 360x640 (same as before) — but unlike before, there's no zoompan
+  // filter running per-frame (which was the main memory/CPU hog), the
+  // scale uses lanczos for a cleaner downscale, and the encode settings
+  // are a step up from ultrafast/crf30 without being heavy enough to
+  // trip the limit again.
   const outWidth = 360;
-  const outHeight = 640; // 9:16, smaller than the X image (1080x1350) — low memory footprint
-  const fps = 20;
-  const frames = seconds * fps;
-  const zoomExpr = `if(eq(on,0),1.06,max(zoom-0.0006,1.0))`;
-  const filter = `zoompan=z='${zoomExpr}':d=${frames}:s=${outWidth}x${outHeight}:fps=${fps},format=yuv420p`;
+  const outHeight = 640;
+  const fps = 30; // TikTok rejects uploads outside 23-60 FPS — 30 is the safe standard
 
   const args = [
     '-y',
     '-loop', '1',
     '-i', inputPath,
-    '-vf', filter,
     '-t', String(seconds),
+    '-vf', `scale=${outWidth}:${outHeight}:flags=lanczos,format=yuv420p`,
+    '-r', String(fps),
     '-c:v', 'libx264',
-    '-preset', 'ultrafast',
-    '-crf', '30',
+    '-preset', 'fast',
+    '-crf', '23',
     '-threads', '1',
     '-pix_fmt', 'yuv420p',
+    '-movflags', '+faststart',
     outputPath
   ];
 
@@ -331,14 +438,44 @@ async function uploadToZernio(buffer, filename, contentType) {
 }
 
 // Creates a post (immediate or scheduled) once media is already uploaded.
-async function createZernioPost({ content, mediaUrl, mediaType, platform, accountId, scheduledFor, timezone }) {
+// `platformTargets` is an array of { platform, accountId } — this is how
+// the SAME uploaded media gets posted to multiple platforms (e.g. TikTok
+// + Instagram) in a single Zernio post, instead of one post per platform.
+// `firstComment`, if set, is applied to the Instagram target only — Zernio
+// auto-posts it as a comment on that platform's post right after it goes
+// live (Instagram-specific; other platforms ignore it).
+async function createZernioPost({ content, mediaUrl, mediaType, platformTargets, scheduledFor, timezone, firstComment }) {
   if (!ZERNIO_API_KEY) throw new Error('Missing ZERNIO_API_KEY');
-  if (!accountId) throw new Error('Missing Zernio accountId');
+  if (!Array.isArray(platformTargets) || !platformTargets.length) {
+    throw new Error('Missing platformTargets — need at least one { platform, accountId }');
+  }
+  for (const t of platformTargets) {
+    if (!t.accountId) throw new Error(`Missing Zernio accountId for platform "${t.platform}"`);
+  }
 
   const body = {
     content,
     mediaItems: mediaUrl ? [{ url: mediaUrl, type: mediaType }] : [],
-    platforms: [{ platform, accountId }]
+    platforms: platformTargets.map(({ platform, accountId }) => {
+      const entry = { platform, accountId };
+
+      if (platform === 'instagram') {
+        const instagramData = {};
+
+        // Video posts need shareToFeed to also land in the main feed —
+        // without it a video-type post only goes out as a Reel. Feed
+        // IMAGE posts don't need this as long as the aspect ratio is
+        // within Instagram's 0.8–1.91 range, which LAYOUT_POST
+        // (1080x1350, exactly 4:5 = 0.8) already satisfies.
+        if (mediaType === 'video') instagramData.shareToFeed = true;
+
+        if (firstComment) instagramData.firstComment = firstComment;
+
+        if (Object.keys(instagramData).length) entry.platformSpecificData = instagramData;
+      }
+
+      return entry;
+    })
   };
   if (scheduledFor) {
     body.scheduledFor = scheduledFor;
@@ -350,8 +487,9 @@ async function createZernioPost({ content, mediaUrl, mediaType, platform, accoun
   // TikTok is a special case: settings go at the TOP LEVEL as `tiktokSettings`,
   // not inside platforms[].platformSpecificData like other platforms — and
   // content_preview_confirmed / express_consent_given are hard requirements,
-  // TikTok rejects the post without them.
-  if (platform === 'tiktok') {
+  // TikTok rejects the post without them. This applies once per post
+  // regardless of how many other platforms are also targeted.
+  if (platformTargets.some(t => t.platform === 'tiktok')) {
     body.tiktokSettings = {
       privacy_level: ZERNIO_TIKTOK_PRIVACY_LEVEL,
       allow_comment: ZERNIO_TIKTOK_ALLOW_COMMENT,
@@ -381,58 +519,109 @@ async function createZernioPost({ content, mediaUrl, mediaType, platform, accoun
   return data.post || data;
 }
 
+// Builds the Zernio caption text. IMPORTANT: this is intentionally NOT
+// `hook + copy`. The hook already appears baked into the poster/video as
+// on-screen text (see buildOverlaySvg) — repeating it here duplicated the
+// same line twice in the caption. The caption should only carry NEW
+// information: the copy plus the CTA, e.g.:
+//   "Telegram messages get read in minutes, not buried in a promo tab.
+//
+//    Link in bio"
+// If `copy` itself happens to restate the hook, that's a batch-content
+// issue, not this function's job to fix — write copy as a distinct
+// supporting line when drafting your Query | Hook | Copy | CTA batches.
+// No hashtags — captions are copy + CTA only.
+//
+// TikTok photo/slideshow posts use the ENTIRE caption as the literal
+// slideshow title, hard-capped by TikTok at 90 characters — post it any
+// longer and Zernio 400s with TIKTOK_PHOTO_TITLE_TOO_LONG. Video posts have
+// no such cap (2,200 chars). This function is the single place captions get
+// assembled, so it's also the single place that enforces the limit — pass
+// mediaKind through and it's structurally impossible for a photo caption to
+// ever exceed 90 chars again, no matter how long copy/cta happen to be.
+const TIKTOK_PHOTO_CAPTION_LIMIT = 90;
+
+function truncateAtWordBoundary(text, maxLength) {
+  if (text.length <= maxLength) return text;
+  const sliced = text.slice(0, maxLength - 1); // reserve 1 char for the ellipsis
+  const lastSpace = sliced.lastIndexOf(' ');
+  const trimmed = lastSpace > 0 ? sliced.slice(0, lastSpace) : sliced;
+  return trimmed.trim() + '…';
+}
+
+function buildCaption({ copy, cta, mediaKind, platformTargets = [] }) {
+  const parts = [];
+  if (copy && copy.trim()) parts.push(copy.trim());
+  if (cta && cta.trim()) parts.push(cta.trim());
+
+  const isPhoto = mediaKind !== 'video'; // treat missing/unknown mediaKind as photo — the stricter, safer default
+  const caption = parts.join(isPhoto ? ' — ' : '\n\n');
+
+  // The 90-char cap is a TikTok-photo-only rule (TikTok uses the whole
+  // caption as the slideshow title). Only enforce it when TikTok is
+  // actually one of the targets on this post — Instagram has no such
+  // limit (2,200 chars), so an Instagram-only or TikTok-video post
+  // shouldn't get needlessly truncated.
+  const needsTiktokCap = isPhoto && platformTargets.some(t => t.platform === 'tiktok');
+
+  if (needsTiktokCap && caption.length > TIKTOK_PHOTO_CAPTION_LIMIT) {
+    return truncateAtWordBoundary(caption, TIKTOK_PHOTO_CAPTION_LIMIT);
+  }
+  return caption;
+}
+
 // Generates the poster (image or short video), uploads it to Zernio, and
 // schedules the post at `scheduledFor` (ISO string, paired with `timezone`).
-// mediaKind: 'image' (default, X/portrait layout) or 'video' (TikTok, 9:16 Ken Burns clip)
+// mediaKind: 'image' (default, X/portrait layout) or 'video' (TikTok, 9:16 static clip)
 async function generateAndSchedule({
-  title, hook, template, imageType = 'poster', lang,
-  platform, accountId, scheduledFor, timezone,
-  mediaKind = 'image', videoSeconds = 3
+  query, hook, copy, cta, orientation,
+  platformTargets, scheduledFor, timezone,
+  mediaKind = 'image', videoSeconds = 3, firstComment
 }) {
-  const movie = await fetchMovie(title, TMDB_API_KEY, { imageType, language: lang });
+  const photo = await searchPexelsPhoto(query, PEXELS_API_KEY, { orientation });
   const layout = mediaKind === 'video' ? LAYOUT_VIDEO : LAYOUT_POST;
 
   const imageBuffer = await generatePosterImage({
-    posterUrl: movie.posterUrl,
-    title: movie.title,
+    photoUrl: photo.photoUrl,
     hook,
-    rating: movie.rating,
-    genres: movie.genres,
-    templateKey: template,
+    copy,
+    cta,
     layout
   });
 
-  const safeTitle = movie.title.replace(/\s+/g, '_');
+  const safeSlug = (hook || query).replace(/\s+/g, '_').slice(0, 40);
   let publicUrl, zernioMediaType, contentType, buffer;
 
   if (mediaKind === 'video') {
-    const duration = Math.min(Math.max(parseInt(videoSeconds, 10) || 3, 3), 4); // clamp 3-4s (TikTok's API minimum is 3s)
+    const duration = Math.min(Math.max(parseInt(videoSeconds, 10) || 3, 3), 10); // clamp 3-10s (TikTok's API minimum is 3s; 10s is a safe ceiling)
     buffer = await imageToVideo(imageBuffer, layout, duration);
     contentType = 'video/mp4';
     zernioMediaType = 'video';
-    publicUrl = await uploadToZernio(buffer, `${safeTitle}_${Date.now()}.mp4`, contentType);
+    publicUrl = await uploadToZernio(buffer, `${safeSlug}_${Date.now()}.mp4`, contentType);
   } else {
     buffer = imageBuffer;
     contentType = 'image/jpeg';
     zernioMediaType = 'image';
-    publicUrl = await uploadToZernio(buffer, `${safeTitle}_${Date.now()}.jpg`, contentType);
+    publicUrl = await uploadToZernio(buffer, `${safeSlug}_${Date.now()}.jpg`, contentType);
   }
 
   const post = await createZernioPost({
-    content: hook,
+    content: buildCaption({ copy, cta, mediaKind, platformTargets }),
     mediaUrl: publicUrl,
     mediaType: zernioMediaType,
-    platform,
-    accountId,
+    platformTargets,
     scheduledFor,
-    timezone
+    timezone,
+    firstComment: resolveFirstComment(firstComment)
   });
 
   return {
-    title: movie.title,
+    hook,
+    photographer: photo.photographer,
     mediaKind,
     publicUrl,
     scheduledFor,
+    platforms: platformTargets.map(t => t.platform),
     postId: post._id || post.id || null,
     status: post.status || null
   };
@@ -442,7 +631,7 @@ async function generateAndSchedule({
 // Jobs are enqueued instantly by /schedule-batch (no generation happens
 // yet). A background ticker wakes up every 30s and generates+uploads+
 // schedules only the jobs whose `generateAt` time has arrived — so a
-// 20-item batch spreads its ffmpeg/TMDB/Zernio work across the whole
+// 20-item batch spreads its Pexels/ffmpeg/Zernio work across the whole
 // window instead of doing it all in one blocking request.
 let queue = [];
 let isProcessingQueue = false;
@@ -477,17 +666,17 @@ async function processDueJobs() {
 
       try {
         const result = await generateAndSchedule({
-          title: job.title,
+          query: job.query,
           hook: job.hook,
-          template: job.template,
-          imageType: job.imageType,
-          lang: job.lang,
-          platform: job.platform,
-          accountId: job.accountId,
+          copy: job.copy,
+          cta: job.cta,
+          orientation: job.orientation,
+          platformTargets: job.platforms,
           scheduledFor: job.scheduledFor,
           timezone: job.timezone,
           mediaKind: job.mediaKind,
-          videoSeconds: job.videoSeconds
+          videoSeconds: job.videoSeconds,
+          firstComment: job.firstComment
         });
         job.status = 'done';
         job.result = result;
@@ -504,10 +693,6 @@ async function processDueJobs() {
 
 // ── Routes ───────────────────────────────────────────────────────
 app.get('/', (req, res) => {
-  const templateOptions = Object.keys(TEMPLATES)
-    .map(key => `<option value="${key}">${TEMPLATES[key].label}</option>`)
-    .join('');
-
   res.send(`
     <html>
       <head>
@@ -567,17 +752,6 @@ app.get('/', (req, res) => {
           button:hover { background: #1d4ed8; }
           .row { display: flex; gap: 12px; }
           .row > div { flex: 1; }
-          #batchResults {
-            margin-top: 16px;
-            font-size: 13px;
-            background: #0d1626;
-            border: 1px solid #2d4066;
-            border-radius: 8px;
-            padding: 10px 12px;
-            white-space: pre-wrap;
-            max-height: 300px;
-            overflow-y: auto;
-          }
           .hint { font-size: 12px; color: #6b84ab; margin-top: 4px; }
 
           .stat-pills { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
@@ -623,48 +797,46 @@ app.get('/', (req, res) => {
         </style>
       </head>
       <body>
-        <h2>Movie Poster Generator</h2>
+        <h2>Marketing Poster Generator</h2>
         <form action="/generate" method="GET" target="_blank">
-          <label>Movie title</label>
-          <input name="title" placeholder="Inception" required/>
+          <label>Pexels search query</label>
+          <input name="query" placeholder="coffee shop morning" required/>
 
-          <label>Hook / caption</label>
-          <textarea name="hook" rows="3" placeholder="A movie that will make you question reality." required></textarea>
+          <label>Hook / headline</label>
+          <input name="hook" placeholder="Your mornings just got better" required/>
 
-          <label>Template</label>
-          <select name="template">${templateOptions}</select>
+          <label>Copy (supporting line — must add NEW info, not restate the hook)</label>
+          <textarea name="copy" rows="2" placeholder="Fresh roasted, delivered to your door."></textarea>
 
-          <label>Image type</label>
-          <select name="image">
-            <option value="poster">Poster (portrait)</option>
-            <option value="backdrop">Backdrop (landscape)</option>
+          <label>CTA button text</label>
+          <input name="cta" placeholder="Shop Now" value="Learn More"/>
+
+          <label>Orientation</label>
+          <select name="orientation">
+            <option value="portrait">Portrait</option>
+            <option value="landscape">Landscape</option>
+            <option value="square">Square</option>
           </select>
 
-          <label>Language (optional, e.g. en, fr, ja)</label>
-          <input name="lang" placeholder="en"/>
+          <label>Video duration (sec, 3-10 — only applies to "Generate Video")</label>
+          <input name="seconds" type="number" min="3" max="10" value="3"/>
 
           <button type="submit" formaction="/generate">Generate Image (X)</button>
           <button type="submit" formaction="/generate-video" style="margin-top:10px; background:#1e3a8a;">Generate Video (TikTok)</button>
         </form>
 
         <h3>Batch Schedule to Zernio</h3>
-        <p class="hint">One movie per line, format: <strong>Title | Hook</strong></p>
-        <textarea id="batchList" rows="8" placeholder="Inception | A movie that will make you question reality.
-The Prestige | Two magicians, one obsession, no mercy."></textarea>
+        <p class="hint">One poster per line, format: <strong>Query | Hook | Copy | CTA | FirstComment</strong></p>
+        <p class="hint">Caption posted to Zernio = Copy + CTA only, no hashtags. The Hook is baked into the image/video as on-screen text and is never repeated in the caption.</p>
+        <p class="hint">FirstComment is optional and Instagram-only (auto-posted right after the post goes live). Leave it blank to skip, or use <strong>{hashtags}</strong> anywhere in it to drop in a rotating set of hashtags from the pool, e.g. "Link in bio! {hashtags}".</p>
+        <textarea id="batchList" rows="8" placeholder="coffee shop morning | Your mornings just got better | Fresh roasted, delivered. | Shop Now | Link in bio! {hashtags}
+skincare routine | Glow starts here | Clinically tested, dermatologist approved. | Try It Free | {hashtags}"></textarea>
 
-        <div class="row">
-          <div>
-            <label>Template</label>
-            <select id="batchTemplate">${templateOptions}</select>
-          </div>
-          <div>
-            <label>Media type</label>
-            <select id="batchMediaKind">
-              <option value="image">Image (X)</option>
-              <option value="video">Video (TikTok)</option>
-            </select>
-          </div>
-        </div>
+        <label>Media type</label>
+        <select id="batchMediaKind">
+          <option value="image">Image (X)</option>
+          <option value="video">Video (TikTok)</option>
+        </select>
 
         <div class="row">
           <div>
@@ -672,8 +844,8 @@ The Prestige | Two magicians, one obsession, no mercy."></textarea>
             <input id="batchInterval" type="number" min="1" value="10"/>
           </div>
           <div id="batchVideoSecondsWrap" style="display:none;">
-            <label>Video length (sec, 3-4)</label>
-            <input id="batchVideoSeconds" type="number" min="3" max="4" value="3"/>
+            <label>Video length (sec, 3-10)</label>
+            <input id="batchVideoSeconds" type="number" min="3" max="10" value="3"/>
           </div>
         </div>
 
@@ -684,17 +856,19 @@ The Prestige | Two magicians, one obsession, no mercy."></textarea>
         <input id="batchLeadMinutes" type="number" min="1" value="5"/>
         <p class="hint">Media isn't rendered upfront — each item is generated and uploaded shortly before it's due, spreading the work out over the whole run.</p>
 
+        <label>Post to</label>
+        <p class="hint">Fill in an account ID for each platform you want this batch posted to — same generated media goes to all of them in one Zernio post. Leave a field blank to skip that platform.</p>
         <div class="row">
           <div>
-            <label>Platform</label>
-            <input id="batchPlatform" placeholder="tiktok" value="${ZERNIO_DEFAULT_PLATFORM}"/>
+            <label>TikTok account ID</label>
+            <input id="batchTiktokAccountId" placeholder="acc_xyz789"/>
           </div>
           <div>
-            <label>Zernio account ID</label>
-            <input id="batchAccountId" placeholder="acc_xyz789" value="${ZERNIO_DEFAULT_ACCOUNT_ID}"/>
-            <p class="hint">Remembered in this browser after you type it once.</p>
+            <label>Instagram account ID</label>
+            <input id="batchInstagramAccountId" placeholder="acc_abc123"/>
           </div>
         </div>
+        <p class="hint">Remembered in this browser after you type them once.</p>
 
         <button id="batchSubmit">Schedule Batch</button>
         <p class="hint" id="batchProgress"></p>
@@ -714,6 +888,7 @@ The Prestige | Two magicians, one obsession, no mercy."></textarea>
           <select id="filterPlatform">
             <option value="">All platforms</option>
             <option value="tiktok">TikTok</option>
+            <option value="instagram">Instagram</option>
             <option value="twitter">X / Twitter</option>
           </select>
           <button id="refreshJobs" style="margin-top:0; width:auto; padding:8px 14px;">Refresh</button>
@@ -723,7 +898,7 @@ The Prestige | Two magicians, one obsession, no mercy."></textarea>
           <table id="jobsTable">
             <thead>
               <tr>
-                <th>Status</th><th>Title</th><th>Media</th><th>Platform</th>
+                <th>Status</th><th>Hook</th><th>Media</th><th>Platform</th>
                 <th>Slot time</th><th>Detail</th>
               </tr>
             </thead>
@@ -741,23 +916,21 @@ The Prestige | Two magicians, one obsession, no mercy."></textarea>
           const filterStatusEl = document.getElementById('filterStatus');
           const filterPlatformEl = document.getElementById('filterPlatform');
           const refreshBtn = document.getElementById('refreshJobs');
-          const accountIdEl = document.getElementById('batchAccountId');
-          const platformEl = document.getElementById('batchPlatform');
+          const tiktokAccountIdEl = document.getElementById('batchTiktokAccountId');
+          const instagramAccountIdEl = document.getElementById('batchInstagramAccountId');
 
-          // Remember accountId/platform in this browser so they don't need
-          // to be retyped every visit. Only kicks in if there's a saved value —
-          // the server-rendered ZERNIO_DEFAULT_ACCOUNT_ID/PLATFORM still wins
-          // on a fresh browser with nothing saved yet.
-          const savedAccountId = localStorage.getItem('zernioAccountId');
-          const savedPlatform = localStorage.getItem('zernioPlatform');
-          if (savedAccountId) accountIdEl.value = savedAccountId;
-          if (savedPlatform) platformEl.value = savedPlatform;
+          // Remember each platform's account ID in this browser so they don't
+          // need to be retyped every visit.
+          const savedTiktokAccountId = localStorage.getItem('zernioTiktokAccountId') || '${ZERNIO_DEFAULT_PLATFORM === 'tiktok' ? ZERNIO_DEFAULT_ACCOUNT_ID : ''}';
+          const savedInstagramAccountId = localStorage.getItem('zernioInstagramAccountId') || '${ZERNIO_DEFAULT_PLATFORM === 'instagram' ? ZERNIO_DEFAULT_ACCOUNT_ID : ''}';
+          if (savedTiktokAccountId) tiktokAccountIdEl.value = savedTiktokAccountId;
+          if (savedInstagramAccountId) instagramAccountIdEl.value = savedInstagramAccountId;
 
-          accountIdEl.addEventListener('input', () => {
-            localStorage.setItem('zernioAccountId', accountIdEl.value.trim());
+          tiktokAccountIdEl.addEventListener('input', () => {
+            localStorage.setItem('zernioTiktokAccountId', tiktokAccountIdEl.value.trim());
           });
-          platformEl.addEventListener('input', () => {
-            localStorage.setItem('zernioPlatform', platformEl.value.trim().toLowerCase());
+          instagramAccountIdEl.addEventListener('input', () => {
+            localStorage.setItem('zernioInstagramAccountId', instagramAccountIdEl.value.trim());
           });
 
           let pollTimer = null;
@@ -813,9 +986,9 @@ The Prestige | Two magicians, one obsession, no mercy."></textarea>
 
               return '<tr>' +
                 '<td><span class="status-badge ' + j.status + '">' + j.status + '</span></td>' +
-                '<td>' + escapeHtml(j.title) + '</td>' +
+                '<td>' + escapeHtml(j.hook) + '</td>' +
                 '<td>' + escapeHtml(j.mediaKind) + '</td>' +
-                '<td>' + escapeHtml(j.platform) + '</td>' +
+                '<td>' + escapeHtml((j.platforms || []).join(', ')) + '</td>' +
                 '<td>' + escapeHtml((j.scheduledFor || '').replace('T', ' ').slice(0, 16)) + '</td>' +
                 '<td>' + detail + '</td>' +
                 '</tr>';
@@ -849,12 +1022,18 @@ The Prestige | Two magicians, one obsession, no mercy."></textarea>
               .filter(Boolean);
 
             const items = lines.map(line => {
-              const [title, ...hookParts] = line.split('|');
-              return { title: (title || '').trim(), hook: hookParts.join('|').trim() };
-            }).filter(i => i.title && i.hook);
+              const parts = line.split('|').map(p => p.trim());
+              return {
+                query: parts[0] || '',
+                hook: parts[1] || '',
+                copy: parts[2] || '',
+                cta: parts[3] || 'Learn More',
+                firstComment: parts[4] || ''
+              };
+            }).filter(i => i.query && i.hook);
 
             if (!items.length) {
-              progressEl.textContent = 'No valid lines found. Use: Title | Hook';
+              progressEl.textContent = 'No valid lines found. Use: Query | Hook | Copy | CTA | FirstComment';
               return;
             }
 
@@ -866,16 +1045,25 @@ The Prestige | Two magicians, one obsession, no mercy."></textarea>
 
             const mediaKind = mediaKindSel.value;
 
+            const platforms = [];
+            const tiktokId = tiktokAccountIdEl.value.trim();
+            const instagramId = instagramAccountIdEl.value.trim();
+            if (tiktokId) platforms.push({ platform: 'tiktok', accountId: tiktokId });
+            if (instagramId) platforms.push({ platform: 'instagram', accountId: instagramId });
+
+            if (!platforms.length) {
+              progressEl.textContent = 'Enter at least one account ID (TikTok and/or Instagram).';
+              return;
+            }
+
             const payload = {
               items,
-              template: document.getElementById('batchTemplate').value,
               mediaKind,
               videoSeconds: parseInt(document.getElementById('batchVideoSeconds').value, 10) || 3,
               intervalMinutes: parseInt(document.getElementById('batchInterval').value, 10) || 10,
               leadMinutes: parseInt(document.getElementById('batchLeadMinutes').value, 10) || 5,
               startTime: new Date(startVal).toISOString(),
-              platform: document.getElementById('batchPlatform').value.trim().toLowerCase(),
-              accountId: document.getElementById('batchAccountId').value.trim()
+              platforms
             };
 
             btn.disabled = true;
@@ -920,25 +1108,22 @@ The Prestige | Two magicians, one obsession, no mercy."></textarea>
 
 app.get('/generate', async (req, res) => {
   try {
-    const { title, hook, template, image, lang } = req.query;
-    if (!title) return res.status(400).json({ error: 'title query param is required' });
-    if (!hook) return res.status(400).json({ error: 'hook query param is required — write your own caption' });
+    const { query, hook, copy, cta, orientation } = req.query;
+    if (!query) return res.status(400).json({ error: 'query param is required — this is your Pexels search term' });
+    if (!hook) return res.status(400).json({ error: 'hook query param is required — write your own headline' });
 
-    const imageType = ['poster', 'backdrop', 'logo'].includes(image) ? image : 'poster';
-    const movie = await fetchMovie(title, TMDB_API_KEY, { imageType, language: lang });
+    const photo = await searchPexelsPhoto(query, PEXELS_API_KEY, { orientation });
 
     const imageBuffer = await generatePosterImage({
-      posterUrl: movie.posterUrl,
-      title: movie.title,
+      photoUrl: photo.photoUrl,
       hook,
-      rating: movie.rating,
-      genres: movie.genres,
-      templateKey: template,
+      copy,
+      cta,
       layout: LAYOUT_POST
     });
 
     res.set('Content-Type', 'image/jpeg');
-    res.set('Content-Disposition', `inline; filename="${movie.title.replace(/\s+/g, '_')}.jpg"`);
+    res.set('Content-Disposition', `inline; filename="${hook.replace(/\s+/g, '_').slice(0, 40)}.jpg"`);
     res.send(imageBuffer);
   } catch (err) {
     console.error(err);
@@ -947,31 +1132,28 @@ app.get('/generate', async (req, res) => {
 });
 
 // TikTok-ready short video: same pipeline, vertical 9:16 layout,
-// then a Ken Burns zoom turns the still into a few seconds of motion.
+// held completely still for the clip's duration (no zoom/pan).
 app.get('/generate-video', async (req, res) => {
   try {
-    const { title, hook, template, image, lang, seconds } = req.query;
-    if (!title) return res.status(400).json({ error: 'title query param is required' });
-    if (!hook) return res.status(400).json({ error: 'hook query param is required — write your own caption' });
+    const { query, hook, copy, cta, orientation, seconds } = req.query;
+    if (!query) return res.status(400).json({ error: 'query param is required — this is your Pexels search term' });
+    if (!hook) return res.status(400).json({ error: 'hook query param is required — write your own headline' });
 
-    const imageType = ['poster', 'backdrop', 'logo'].includes(image) ? image : 'poster';
-    const movie = await fetchMovie(title, TMDB_API_KEY, { imageType, language: lang });
+    const photo = await searchPexelsPhoto(query, PEXELS_API_KEY, { orientation });
 
     const imageBuffer = await generatePosterImage({
-      posterUrl: movie.posterUrl,
-      title: movie.title,
+      photoUrl: photo.photoUrl,
       hook,
-      rating: movie.rating,
-      genres: movie.genres,
-      templateKey: template,
+      copy,
+      cta,
       layout: LAYOUT_VIDEO
     });
 
-    const duration = Math.min(Math.max(parseInt(seconds, 10) || 3, 2), 4);
+    const duration = Math.min(Math.max(parseInt(seconds, 10) || 3, 2), 10);
     const videoBuffer = await imageToVideo(imageBuffer, LAYOUT_VIDEO, duration);
 
     res.set('Content-Type', 'video/mp4');
-    res.set('Content-Disposition', `inline; filename="${movie.title.replace(/\s+/g, '_')}.mp4"`);
+    res.set('Content-Disposition', `inline; filename="${hook.replace(/\s+/g, '_').slice(0, 40)}.mp4"`);
     res.send(videoBuffer);
   } catch (err) {
     console.error(err);
@@ -979,39 +1161,42 @@ app.get('/generate-video', async (req, res) => {
   }
 });
 
-// Batch schedule: takes a list of { title, hook } items and enqueues one
-// job per item. Each job only generates its poster/video, uploads it to
-// Zernio, and creates the scheduled post once `generateAt` arrives — by
-// default `leadMinutes` before its `scheduledFor` slot — instead of doing
-// all the heavy work upfront. Returns immediately with a batchId to poll.
+// Batch schedule: takes a list of { query, hook, copy, cta } items and
+// enqueues one job per item. Each job only generates its poster/video,
+// uploads it to Zernio, and creates the scheduled post once `generateAt`
+// arrives — by default `leadMinutes` before its `scheduledFor` slot —
+// instead of doing all the heavy work upfront. Returns immediately with
+// a batchId to poll.
 //
 // Body:
 // {
-//   items: [{ title, hook, template?, image?, lang?, mediaKind? }, ...],
-//   template: "tonights_pick",        // default template if item doesn't override
+//   items: [{ query, hook, copy, cta, firstComment?, orientation?, mediaKind? }, ...],
 //   mediaKind: "image" | "video",     // default media kind, "image" if omitted
-//   videoSeconds: 3,                  // Ken Burns clip length, 2-4s, video only
+//   videoSeconds: 3,                  // static clip length, 3-10s, video only
 //   intervalMinutes: 10,              // spacing between each post's scheduledFor
 //   leadMinutes: 5,                   // how long before scheduledFor to generate+upload
 //   startTime: "2026-08-14T18:00:00.000Z",
-//   platform: "tiktok",
-//   accountId: "acc_xyz789",
+//   platforms: [{ platform: "tiktok", accountId: "acc_xyz789" }, { platform: "instagram", accountId: "acc_abc123" }],
 //   timezone: "America/New_York"      // optional, defaults to UTC
 // }
+// Every item in the batch posts to ALL platforms listed in `platforms` —
+// the same generated image/video is uploaded once and referenced in a
+// single Zernio post that targets every platform at once.
 app.post('/schedule-batch', async (req, res) => {
   try {
     const {
-      items, template, intervalMinutes, startTime,
-      platform, accountId, timezone,
+      items, intervalMinutes, startTime,
+      platforms, timezone,
       mediaKind, videoSeconds, leadMinutes
     } = req.body || {};
 
     if (!Array.isArray(items) || !items.length) {
-      return res.status(400).json({ error: 'items must be a non-empty array of { title, hook }' });
+      return res.status(400).json({ error: 'items must be a non-empty array of { query, hook }' });
     }
     if (!startTime) return res.status(400).json({ error: 'startTime is required (ISO datetime)' });
-    if (!platform) return res.status(400).json({ error: 'platform is required (e.g. "tiktok")' });
-    if (!accountId) return res.status(400).json({ error: 'accountId is required (your Zernio account ID)' });
+    if (!Array.isArray(platforms) || !platforms.length) {
+      return res.status(400).json({ error: 'platforms is required — an array of { platform, accountId }' });
+    }
 
     // Zernio's platform field is a lowercase-only enum — normalize so a form
     // typo like "Tiktok" or "TIKTOK " doesn't fail every job in the batch.
@@ -1020,11 +1205,18 @@ app.post('/schedule-batch', async (req, res) => {
       'threads', 'pinterest', 'reddit', 'bluesky', 'googlebusiness',
       'telegram', 'snapchat', 'whatsapp', 'discord', 'slack'
     ];
-    const normalizedPlatform = String(platform).trim().toLowerCase();
-    if (!ZERNIO_PLATFORMS.includes(normalizedPlatform)) {
-      return res.status(400).json({
-        error: `platform "${platform}" is not valid — must be one of: ${ZERNIO_PLATFORMS.join(', ')}`
-      });
+    const normalizedTargets = [];
+    for (const t of platforms) {
+      const normalizedPlatform = String(t.platform || '').trim().toLowerCase();
+      if (!ZERNIO_PLATFORMS.includes(normalizedPlatform)) {
+        return res.status(400).json({
+          error: `platform "${t.platform}" is not valid — must be one of: ${ZERNIO_PLATFORMS.join(', ')}`
+        });
+      }
+      if (!t.accountId || !String(t.accountId).trim()) {
+        return res.status(400).json({ error: `accountId is required for platform "${normalizedPlatform}"` });
+      }
+      normalizedTargets.push({ platform: normalizedPlatform, accountId: String(t.accountId).trim() });
     }
 
     const defaultMediaKind = mediaKind === 'video' ? 'video' : 'image';
@@ -1048,26 +1240,26 @@ app.post('/schedule-batch', async (req, res) => {
         ? item.mediaKind
         : defaultMediaKind;
 
-      const hasRequiredFields = Boolean(item.title && item.hook);
+      const hasRequiredFields = Boolean(item.query && item.hook);
 
       return {
         id: crypto.randomUUID(),
         batchId,
         createdAt: new Date(now).toISOString(),
-        title: item.title || '',
+        query: item.query || '',
         hook: item.hook || '',
-        template: item.template || template,
-        imageType: ['poster', 'backdrop', 'logo'].includes(item.image) ? item.image : 'poster',
-        lang: item.lang,
+        copy: item.copy || '',
+        cta: item.cta || 'Learn More',
+        firstComment: item.firstComment || '',
+        orientation: item.orientation || 'portrait',
         mediaKind: itemMediaKind,
         videoSeconds,
-        platform: normalizedPlatform,
-        accountId,
+        platforms: normalizedTargets,
         timezone,
         scheduledFor: scheduledForIso,
         generateAt: new Date(generateAtMs).toISOString(),
         status: hasRequiredFields ? 'pending' : 'failed',
-        error: hasRequiredFields ? null : 'Each item needs a title and hook',
+        error: hasRequiredFields ? null : 'Each item needs a query and hook',
         result: null
       };
     });
@@ -1083,7 +1275,7 @@ app.post('/schedule-batch', async (req, res) => {
       batchId,
       queued: newJobs.length,
       jobs: newJobs.map(j => ({
-        id: j.id, title: j.title, mediaKind: j.mediaKind,
+        id: j.id, hook: j.hook, mediaKind: j.mediaKind,
         scheduledFor: j.scheduledFor, generateAt: j.generateAt, status: j.status
       }))
     });
@@ -1107,7 +1299,7 @@ app.get('/batch-status/:batchId', (req, res) => {
     done: jobs.filter(j => j.status === 'done').length,
     failed: jobs.filter(j => j.status === 'failed').length,
     jobs: jobs.map(j => ({
-      id: j.id, title: j.title, mediaKind: j.mediaKind, platform: j.platform,
+      id: j.id, hook: j.hook, mediaKind: j.mediaKind, platforms: (j.platforms || []).map(t => t.platform),
       scheduledFor: j.scheduledFor, generateAt: j.generateAt,
       status: j.status, error: j.error, result: j.result
     }))
@@ -1124,7 +1316,7 @@ app.get('/batches', (req, res) => {
       byBatch[j.batchId] = {
         batchId: j.batchId,
         createdAt: j.createdAt,
-        platform: j.platform,
+        platforms: (j.platforms || []).map(t => t.platform),
         total: 0, pending: 0, processing: 0, done: 0, failed: 0
       };
     }
@@ -1143,7 +1335,7 @@ app.get('/jobs', (req, res) => {
   let jobs = [...queue];
 
   if (status) jobs = jobs.filter(j => j.status === status);
-  if (platform) jobs = jobs.filter(j => j.platform === platform);
+  if (platform) jobs = jobs.filter(j => (j.platforms || []).some(t => t.platform === platform));
 
   jobs.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
   if (limit) jobs = jobs.slice(0, Math.max(parseInt(limit, 10) || 100, 1));
@@ -1161,7 +1353,7 @@ app.get('/jobs', (req, res) => {
     count: jobs.length,
     jobs: jobs.map(j => ({
       id: j.id, batchId: j.batchId, createdAt: j.createdAt,
-      title: j.title, mediaKind: j.mediaKind, platform: j.platform,
+      hook: j.hook, mediaKind: j.mediaKind, platforms: (j.platforms || []).map(t => t.platform),
       scheduledFor: j.scheduledFor, generateAt: j.generateAt,
       status: j.status, error: j.error,
       postId: j.result ? j.result.postId : null,
@@ -1175,7 +1367,7 @@ loadQueue()
   .then(() => {
     setInterval(processDueJobs, 30 * 1000); // check for due jobs every 30s
     app.listen(PORT, () => {
-      console.log(`Poster generator running at http://localhost:${PORT}`);
+      console.log(`Marketing poster generator running at http://localhost:${PORT}`);
     });
   })
   .catch(err => {
